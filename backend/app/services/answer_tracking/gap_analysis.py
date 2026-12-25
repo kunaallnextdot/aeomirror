@@ -18,11 +18,13 @@ import logging
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.core import ai_usage
 from app.db.models import (
     Monitor, PromptGapAnalysis, PromptResult, PromptResultAnalysis, PromptRun, PromptSet,
     Scan, TrackedPrompt,
 )
 
+from . import metering
 from . import providers as provider_registry
 from .extraction import brand_context
 
@@ -129,13 +131,16 @@ def _zero_mention_prompts(db: Session, run: PromptRun) -> dict[str, list]:
             if total[pid] > 0 and hits.get(pid, 0) == 0}
 
 
-async def run_gap_analysis_for_run(db: Session, run: PromptRun) -> dict:
+async def run_gap_analysis_for_run(db: Session, run: PromptRun, *, resume: bool = False) -> dict:
     """Generate/refresh gap-to-action for every zero-mention prompt in the run. Replaces
-    prior rows (reanalyse-safe). Adds cost to the run. Never calls answer providers."""
+    prior rows (reanalyse-safe), or with `resume` keeps them and does the rest. Each row is
+    saved as soon as it is paid for. Adds cost to the run. Never calls answer providers."""
     # Always clear prior rows so a reanalyse (or a flag flip to off) never leaves stale data.
-    db.query(PromptGapAnalysis).filter(PromptGapAnalysis.run_id == run.id).delete(
-        synchronize_session=False)
-    db.commit()
+    prior = db.query(PromptGapAnalysis).filter(PromptGapAnalysis.run_id == run.id)
+    if not resume or not settings.answer_tracking_gap_analysis_enabled:
+        prior.delete(synchronize_session=False)
+        db.commit()
+    have = {g.prompt_id for g in prior.all()}
 
     if not settings.answer_tracking_gap_analysis_enabled:
         return {"run_id": run.id, "generated": 0, "calls": 0, "skipped": "disabled"}
@@ -150,19 +155,25 @@ async def run_gap_analysis_for_run(db: Session, run: PromptRun) -> dict:
     texts = {p.id: p.text for p in db.query(TrackedPrompt)
              .filter(TrackedPrompt.prompt_set_id == run.prompt_set_id).all()}
 
-    zero = _zero_mention_prompts(db, run)          # prompt_id -> recommended names
+    zero = {pid: names for pid, names in _zero_mention_prompts(db, run).items()
+            if pid not in have}                     # prompt_id -> recommended names
     timeout = settings.answer_tracking_query_timeout_seconds
+    rate = provider_registry.rate_for(settings.answer_tracking_extraction_provider.strip().lower())
     calls = 0
     generated = 0
     for pid, recommended in zero.items():
         prompt = build_gap_prompt(texts.get(pid, ""), recommended, brand, findings)
         rec = {"why": None, "actions": [], "has_signal": False}
         try:
-            res = await provider.query(prompt, timeout=timeout)
+            with ai_usage.context(run.organization_id, "answer_tracking_gap"):
+                res = await metering.query(provider, prompt, timeout=timeout)
             calls += 1
+            run.estimated_cost_usd = round((run.estimated_cost_usd or 0.0) + rate, 6)
             parsed = parse_gap(res.text)
             if parsed is not None:
                 rec = _normalize_gap(parsed)
+        except ai_usage.LimitReached:
+            break       # the remaining prompts simply have no suggestions
         except Exception:   # noqa: BLE001 — a failure is not fatal; store an empty gap row
             log.exception("answer-tracking: gap analysis failed run=%s prompt=%s", run.id, pid)
         db.add(PromptGapAnalysis(
@@ -171,9 +182,7 @@ async def run_gap_analysis_for_run(db: Session, run: PromptRun) -> dict:
             why=rec["why"], actions=rec["actions"], has_signal=rec["has_signal"],
             model=getattr(provider, "model", settings.answer_tracking_gap_analysis_model_resolved),
         ))
+        db.commit()
         generated += 1
 
-    rate = provider_registry.rate_for(settings.answer_tracking_extraction_provider.strip().lower())
-    run.estimated_cost_usd = round((run.estimated_cost_usd or 0.0) + calls * rate, 6)
-    db.commit()
     return {"run_id": run.id, "generated": generated, "calls": calls}

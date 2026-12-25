@@ -125,7 +125,8 @@ def analyze_content(text: str, *, url: str, page_title: str | None = None,
         return None
     context = {"url": url, "title": (page_title or "")[:200], "text": snippet}
     user = "Page (JSON):\n" + json.dumps(context) + "\n\n" + _INSTRUCTIONS
-    raw = ai.complete(_SYSTEM, user, max_tokens=max_tokens or settings.ai_max_tokens, timeout=timeout)
+    raw = ai.complete(_SYSTEM, user, max_tokens=max_tokens or settings.ai_max_tokens,
+                      timeout=timeout, retry_timeouts=False)
     if not raw:
         return None
     data = _parse_json(raw)

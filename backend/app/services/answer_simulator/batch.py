@@ -17,6 +17,7 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.core import ai_usage
 from app.core.cache import TTLCache
 from app.db.models import (
     EXTRACTION_COMPLETE, RUN_COMPLETED,
@@ -201,8 +202,9 @@ async def _simulate_one(db: Session, run: PromptRun, prompt: TrackedPrompt, *, u
     if should_call_llm:
         async with semaphore:
             try:
-                sim_answer = await provider.generate_answer(
-                    prompt.text, scored, timeout=settings.answer_simulator_timeout_seconds)
+                with ai_usage.context(run.organization_id, "answer_simulator"):
+                    sim_answer = await provider.generate_answer(
+                        prompt.text, scored, timeout=settings.answer_simulator_timeout_seconds)
                 answer_text = sim_answer.answer_text
                 missing_information = sim_answer.missing_information
                 confidence = sim_answer.confidence

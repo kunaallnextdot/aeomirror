@@ -6,9 +6,12 @@ engine/exporters so the generation logic stays pure and testable.
 """
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 
 from app.config import settings
+from app.core import ai_usage, inflight
+from app.core.cache import TTLCache
 from app.db.models import SCAN_COMPLETED, USAGE_AI_NARRATIVE, Report, ReportExport
 from app.reports.engine import REPORT_VERSION, build_report
 
@@ -56,7 +59,13 @@ def scan_to_input(scan_row) -> dict:
     }
 
 
-def _ai_narrative(db, report: dict, scan_row, *, tier: str, email_verified: bool) -> dict | None:
+# Scans whose last narrative attempt failed. Without this, every view of the report would
+# pay for another attempt.
+_narrative_failures = TTLCache(settings.ai_failure_cooldown_seconds)
+
+
+def _ai_narrative(db, report: dict, scan_row, *, tier: str, email_verified: bool,
+                  force: bool = False) -> dict | None:
     """Generate a grounded AI narrative for this report subject to the cost/abuse
     guardrails, or None (→ rule-based fallback) if AI is off, a guardrail blocks it,
     or generation/validation fails. Records one usage event per SUCCESSFUL call.
@@ -77,9 +86,15 @@ def _ai_narrative(db, report: dict, scan_row, *, tier: str, email_verified: bool
         if entitlements.ai_narratives_this_month(db, org_id) >= settings.ai_free_monthly_narratives:
             return None
 
+    failure_key = f"narrative-failed:{scan_row.id}:{tier}"
+    if not force and _narrative_failures.get(failure_key):
+        return None
+
     from app.reports import ai_writer
-    fresh = ai_writer.write_narrative(report, tier=tier)
+    with ai_usage.context(org_id, "report_narrative"):
+        fresh = ai_writer.write_narrative(report, tier=tier)
     if not fresh:
+        _narrative_failures.set(failure_key, True)
         return None
     # One usage row per real Anthropic call (drives both caps); then stamp provenance.
     entitlements.record_usage(db, org_id, USAGE_AI_NARRATIVE)
@@ -236,6 +251,36 @@ def get_or_build_report(db, scan_row) -> tuple[dict, Report | None]:
     return report, row
 
 
+# Longer than one narrative call can take (two attempts plus the backoff).
+_NARRATIVE_LOCK_SECONDS = 2 * settings.ai_timeout_seconds + 15
+
+
+def _stored_narrative(db, scan_id: str, tier: str) -> dict | None:
+    """A narrative already paid for that serves `tier`, from ANY of the scan's report rows:
+    simultaneous first views each create their own row, so it may not be on the latest."""
+    rows = (db.query(Report).filter(Report.scan_id == scan_id, Report.version == REPORT_VERSION)
+            .order_by(Report.generated_at.desc()).populate_existing().all())
+    found = [ai for ai in ((r.data or {}).get("ai") for r in rows) if ai]
+    paid = [ai for ai in found if (ai.get("_meta") or {}).get("tier") == "paid"]
+    return next(iter(paid or (found if tier == "free" else [])), None)
+
+
+def _await_narrative(db, scan_row, report: dict, tier: str, key: str) -> dict:
+    """Another request is writing this narrative: wait for it and reuse the result. Gives
+    up after one attempt's timeout and returns the report as it stands."""
+    deadline = time.monotonic() + settings.ai_timeout_seconds
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        token = inflight.acquire(key, 5)
+        if token is not None:       # the writer has finished
+            inflight.release(key, token)
+            break
+    ai_block = _stored_narrative(db, scan_row.id, tier)
+    if ai_block:
+        report["ai"] = ai_block
+    return report
+
+
 def generate_report(db, scan_row, *, user=None, refresh_ai: bool = False) -> dict:
     """The report for a scan, with the AI narrative merged in and persisted. Returns
     (report_dict, row).
@@ -273,9 +318,26 @@ def generate_report(db, scan_row, *, user=None, refresh_ai: bool = False) -> dic
     upgrade = bool(cached_ai) and tier == "paid" and cached_tier == "free"
     ai_block = cached_ai
     if settings.ai_enabled and (refresh_ai or not cached_ai or upgrade):
-        fresh = _ai_narrative(db, report, scan_row, tier=tier, email_verified=email_verified)
-        if fresh:                       # on failure keep whatever was cached (maybe None)
-            ai_block = fresh
+        # Opening a report can fire this several times at once; only one of them pays.
+        key = f"narrative:{scan_row.id}"
+        token = inflight.acquire(key, _NARRATIVE_LOCK_SECONDS)
+        if token is None:
+            if cached_ai:               # what we have, unless something better arrives
+                report["ai"] = cached_ai
+            return _await_narrative(db, scan_row, report, tier, key), row
+        try:
+            # Another request may have finished since we read the row.
+            existing = None if refresh_ai else _stored_narrative(db, scan_row.id, tier)
+            if existing:
+                report["ai"] = existing
+                return report, _persist_report(db, scan_row, report, row)
+            fresh = _ai_narrative(db, report, scan_row, tier=tier, email_verified=email_verified,
+                                  force=refresh_ai)
+            if fresh:                   # on failure keep whatever was cached (maybe None)
+                report["ai"] = fresh
+                return report, _persist_report(db, scan_row, report, row)
+        finally:
+            inflight.release(key, token)
     if ai_block:
         report["ai"] = ai_block
     if ai_block is not cached_ai:

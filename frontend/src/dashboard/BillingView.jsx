@@ -80,6 +80,7 @@ export default function BillingView() {
   const usageAll = sub.usage || {};
   const subscription = sub.subscription;
   const isPro = plan === "pro";
+  const unpaid = subscription?.status === "past_due";
 
   return (
     <div className="spectrum-screen"><Shell>
@@ -97,14 +98,27 @@ export default function BillingView() {
                   ? <>Cancels on {fmtDate(subscription.current_period_end)}</>
                   : subscription.status === "active"
                     ? <>Renews {fmtDate(subscription.current_period_end)}</>
-                    : <>Status: {subscription.status}</>}
+                    : unpaid ? <>Payment failed</> : <>Status: {subscription.status}</>}
               </div>
             )}
-            {isPro && subscription && (
+            {unpaid && (
+              <div className="sp-bill-notice" role="alert" style={{ marginTop: 10 }}>
+                {isPro && subscription.grace_ends_at
+                  ? <>Your last payment failed. You keep Pro until {fmtDate(subscription.grace_ends_at)}; after that your account moves to Free unless the payment succeeds.</>
+                  : <>Your last payment failed, so Pro is paused. It comes back as soon as the payment succeeds.</>}
+              </div>
+            )}
+            {subscription && (
               <div style={{ marginTop: 12, display: "flex", gap: 8 }}>
+                {unpaid && subscription.payment_url && (
+                  <a className="sp-btn sp-gradient sp-sm" href={subscription.payment_url} target="_blank" rel="noopener noreferrer"><CreditCard size={13} /> Pay now</a>
+                )}
                 {subscription.cancel_at_period_end
                   ? <button className="sp-btn sp-gradient sp-sm" disabled={busy} onClick={() => manage(billing.resume, "Subscription resumed.")}><RefreshCw size={13} /> Resume</button>
-                  : <button className="sp-btn sp-ghost sp-sm" disabled={busy} onClick={() => manage(billing.cancel, "Subscription will cancel at period end.")}>Cancel subscription</button>}
+                  : !unpaid
+                    ? <button className="sp-btn sp-ghost sp-sm" disabled={busy} onClick={() => manage(billing.cancel, "Subscription will cancel at period end.")}>Cancel subscription</button>
+                    /* Unpaid: there is no paid time left to keep, so end it now. */
+                    : <button className="sp-btn sp-ghost sp-sm" disabled={busy} onClick={() => manage(billing.cancelNow, "Subscription cancelled.")}>Cancel now</button>}
               </div>
             )}
           </div>
@@ -117,6 +131,7 @@ export default function BillingView() {
                 <Meter label="Scans" q={usageAll.scans} />
                 <Meter label="Monitors" q={usageAll.monitors} />
                 <Meter label="Comparisons" q={usageAll.compares} />
+                <Meter label="Answer Tracking runs" q={usageAll.answer_tracking} />
               </div>
             )}
           </div>

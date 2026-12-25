@@ -16,12 +16,23 @@ import os
 os.environ["ENVIRONMENT"] = "test"
 os.environ["ALLOW_PRIVATE_HOSTS"] = "True"
 os.environ["FREE_SCANS_PER_WINDOW"] = "1000"
-os.environ["DATABASE_URL"] = "sqlite:///./test_aeomirror.db"
+# TEST_DATABASE_URL lets separate pytest processes run side by side on their own files.
+os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL", "sqlite:///./test_aeomirror.db")
 os.environ["REDIS_URL"] = ""  # -> in-memory cache + rate limiter
 # Force AI OFF by default so the suite NEVER hits the real Anthropic API, even when a
 # real ANTHROPIC_API_KEY is present in backend/.env. The AI tests turn it on explicitly
 # by monkeypatching settings.anthropic_api_key + app.core.ai.complete.
 os.environ["ANTHROPIC_API_KEY"] = ""
+# Same for the other paid providers and Stripe: a real key in backend/.env must never be
+# used by a test. Tests that need one set a fake key and stub the HTTP call.
+for _name in ("OPENAI_API_KEY", "PERPLEXITY_API_KEY", "GEMINI_API_KEY",
+              "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_PRICE_PRO"):
+    os.environ[_name] = ""
+# Production has AI spending limits on by default. Off here, because most AI tests use made-up
+# models that have no price; the limit tests set their own.
+os.environ["AI_MONTHLY_SPEND_LIMIT_USD"] = "off"
+os.environ["AI_ORG_MONTHLY_SPEND_LIMIT_USD"] = "off"
+os.environ["AI_TOKEN_PRICES_JSON"] = ""
 # Phase 9: billing gating is OFF by default in tests so pre-billing tests keep full
 # access. The billing tests flip settings.billing_enforced on to exercise gating.
 os.environ["BILLING_ENFORCED"] = "false"

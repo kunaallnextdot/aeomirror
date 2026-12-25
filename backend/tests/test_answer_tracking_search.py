@@ -55,7 +55,8 @@ def test_anthropic_passes_search_tool_and_parses_multiblock_citations(monkeypatc
     res = asyncio.run(prov.query("q", timeout=10, search=True))
     # tool wired with the configured version string
     tools = cap["body"]["tools"]
-    assert tools == [{"type": settings.answer_tracking_anthropic_search_tool, "name": "web_search"}]
+    assert tools == [{"type": settings.answer_tracking_anthropic_search_tool, "name": "web_search",
+                      "max_uses": settings.answer_tracking_anthropic_max_searches}]
     # text concatenated across all text blocks
     assert res.text == "Acme is great. See more."
     # citations deduped by url, order preserved

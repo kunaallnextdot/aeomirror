@@ -406,6 +406,15 @@ class SchedulerLease(Base):
     expires_at = Column(DateTime, nullable=False)
 
 
+class InflightClaim(Base):
+    __tablename__ = "inflight_claims"
+    # Who is doing a paid piece of work right now (app/core/inflight.py), when there is no
+    # Redis. Deleted when the work ends; an expired row may be taken over.
+    key = Column(String, primary_key=True)
+    token = Column(String, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+
+
 class MonitorHistory(Base):
     __tablename__ = "monitor_history"
     # One row per completed scan of a monitor. Stores a compact snapshot (scores +
@@ -543,7 +552,15 @@ class Subscription(Base):
     current_period_start = Column(DateTime, nullable=True)
     current_period_end = Column(DateTime, nullable=True)
     cancel_at_period_end = Column(Boolean, nullable=False, default=False)
+    # When the provider confirmed that cancellation. NULL with the flag set: requested here
+    # (by a version before 2026-12) but never sent, so the customer is still being billed.
+    cancel_confirmed_at = Column(DateTime, nullable=True)
     canceled_at = Column(DateTime, nullable=True)
+    # A failed renewal: when the grace period started (NULL: none was given), where the
+    # customer can pay the open invoice, and when we told them the grace period was over.
+    past_due_since = Column(DateTime, nullable=True)
+    payment_url = Column(String, nullable=True)
+    grace_ended_notice_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow)
 
@@ -558,6 +575,10 @@ class Payment(Base):
     user_id = Column(String, index=True, nullable=True)
     provider = Column(String, nullable=False, default="stripe")
     provider_payment_id = Column(String, index=True, nullable=True)
+    # The provider's invoice and payment-intent ids. The invoice id keeps a renewal from
+    # being recorded twice; both let refunds and disputes find the payment they reverse.
+    provider_invoice_id = Column(String, index=True, nullable=True)
+    provider_payment_intent_id = Column(String, index=True, nullable=True)
     kind = Column(String, nullable=False)            # subscription | one_time_report
     plan_code = Column(String, nullable=True)
     scan_id = Column(String, index=True, nullable=True)   # set for one_time_report
@@ -628,6 +649,33 @@ class UsageEvent(Base):
     organization_id = Column(String, index=True, nullable=False)
     kind = Column(String, nullable=False)            # e.g. "compare"
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+
+# One live Answer Tracking run / one paid re-analysis of a stored run. Kept apart from
+# prompt_runs so deleting a prompt set does not hand the month's quota back.
+USAGE_ANSWER_TRACKING_RUN = "answer_tracking_run"
+USAGE_ANSWER_TRACKING_REANALYSIS = "answer_tracking_reanalysis"
+
+
+class AiUsage(Base):
+    """One paid model call, written before it is sent and completed when the response arrives
+    (see app/core/ai_usage.py). `cost_usd` is NULL when no price is known, never a guess."""
+    __tablename__ = "ai_usage"
+    __table_args__ = (
+        Index("ix_ai_usage_created_at", "created_at"),
+        Index("ix_ai_usage_org_created", "organization_id", "created_at"),
+    )
+    id = Column(String, primary_key=True, default=_uuid)
+    organization_id = Column(String, nullable=True)    # NULL: org deleted, or no org
+    feature = Column(String, nullable=False)
+    provider = Column(String, nullable=False)
+    model = Column(String, nullable=False)
+    input_tokens = Column(Integer, nullable=True)      # NULL: not reported
+    output_tokens = Column(Integer, nullable=True)
+    web_searches = Column(Integer, nullable=True)
+    cost_usd = Column(Float, nullable=True)
+    cost_source = Column(String, nullable=True)        # tokens | per_call_rate | reserved
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
 # ============================ Contact & Support ============================

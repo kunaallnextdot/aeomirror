@@ -860,8 +860,12 @@ export const billing = {
   subscription: () => request(`/billing/subscription`),
   checkout: (body) => request(`/billing/checkout`, { method: "POST", body: JSON.stringify(body) }),
   completeDev: (reference) => request(`/billing/checkout/complete`, { method: "POST", body: JSON.stringify({ reference }) }),
-  cancel: () => request(`/billing/subscription/cancel`, { method: "PATCH" }),
-  resume: () => request(`/billing/subscription/resume`, { method: "PATCH" }),
+  // errorContext: a provider failure (502) carries a message the customer must see, since
+  // they may still be billed.
+  cancel: () => request(`/billing/subscription/cancel`, { method: "PATCH", errorContext: true }),
+  cancelNow: () => request(`/billing/subscription/cancel`,
+    { method: "PATCH", body: JSON.stringify({ at_period_end: false }), errorContext: true }),
+  resume: () => request(`/billing/subscription/resume`, { method: "PATCH", errorContext: true }),
   payments: () => request(`/billing/payments`),
   invoices: () => request(`/billing/invoices`),
 };

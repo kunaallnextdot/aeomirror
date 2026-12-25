@@ -241,6 +241,7 @@ function SiteAnswerTracking({ monitorId, selectedRunId, canRun }) {
   const estimate = data.estimate;
   const estCalls = estimate?.call_count ?? 0;
   const estCost = estimate?.estimated_cost_usd;
+  const activePrompts = (data.prompts || []).filter((p) => p.is_active).length;
   const noProviders = estimate && (!estimate.providers || estimate.providers.length === 0);
   const existing = new Set((data.prompts || []).map((p) => p.text.trim().toLowerCase()));
   const suggestions = (data.suggestions || []).filter((s) => !existing.has(s.trim().toLowerCase()));
@@ -329,6 +330,20 @@ function SiteAnswerTracking({ monitorId, selectedRunId, canRun }) {
                 </>
               )}
             </div>
+          </div>
+        )}
+        {canRun && data.run_quota && !data.run_quota.unlimited && (
+          <div className="sp-at-note">
+            {data.run_quota.used} of {data.run_quota.limit} runs used this month.{" "}
+            {data.scheduled_tracking
+              ? "After your first run, this site is tracked automatically."
+              : "Automatic tracking is included with Pro."}
+          </div>
+        )}
+        {canRun && activePrompts > data.run_max_prompts && data.run_max_prompts < data.max_prompts && (
+          <div className="sp-at-note">
+            A run on your plan covers up to {data.run_max_prompts} active prompts, and {activePrompts} are on.
+            Turn some off, or upgrade to Pro.
           </div>
         )}
         {runMsg && <div className={runMsg.ok ? "sp-at-run-ok" : "sp-at-run-err"}>{runMsg.text}</div>}

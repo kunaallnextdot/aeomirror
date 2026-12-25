@@ -18,12 +18,13 @@ from app.admin import settings_store as settings_svc
 from app.api.deps import get_admin
 from app.api.routes_scan import _client_ip, _ip_hash, _normalize, run_scan, scan_slot
 from app.config import settings
+from app.core import ai_usage
 from app.core.observability import metrics
 from app.core.security import generate_token, hash_token, token_expiry
 from app.core.ssrf import UnsafeUrlError, validate_url
 from app.db.models import (
     ALERT_OPEN, CONTACT_STATUSES, JOB_FAILED, MONITOR_ACTIVE, MONITOR_PAUSED,
-    AiContentInsight, Alert, Contact, EmailVerification, Invitation, Monitor,
+    AiContentInsight, AiUsage, Alert, Contact, EmailVerification, Invitation, Monitor,
     MonitorHistory, NotificationLog, Organization, OrganizationMember, PasswordReset,
     PromptGapAnalysis, PromptResult, PromptResultAnalysis, PromptRun, PromptSet, Report,
     ReportExport,
@@ -192,11 +193,31 @@ def admin_reset_password(user_id: str, request: Request, admin: User = Depends(g
             "dev_reset_token": raw if not settings.is_production else None}
 
 
+def _stop_billing(db: Session, org_id: str) -> None:
+    """End the org's subscriptions at the provider, or refuse the deletion that needs it."""
+    from app.billing.providers.base import ProviderError
+    from app.billing.service import end_subscriptions
+    try:
+        end_subscriptions(db, org_id)
+    except ProviderError:
+        db.rollback()
+        raise HTTPException(status_code=502, detail=(
+            "The payment provider did not confirm cancelling this organization's subscription, "
+            "so nothing was deleted. Please try again."))
+
+
 @router.delete("/users/{user_id}", response_model=UserActionResult)
 def admin_delete_user(user_id: str, request: Request, admin: User = Depends(get_admin), db: Session = Depends(get_db)):
     u = _get_user(db, user_id)
     if u.id == admin.id:
         raise HTTPException(status_code=409, detail="You cannot delete your own admin account.")
+    # Their organization stays, but if nobody else belongs to it, nobody could cancel.
+    for (org_id,) in (db.query(OrganizationMember.organization_id)
+                      .filter(OrganizationMember.user_id == u.id).all()):
+        if not (db.query(OrganizationMember.id)
+                .filter(OrganizationMember.organization_id == org_id,
+                        OrganizationMember.user_id != u.id).first()):
+            _stop_billing(db, org_id)
     db.query(OrganizationMember).filter(OrganizationMember.user_id == u.id).delete(synchronize_session=False)
     db.query(SessionModel).filter(SessionModel.user_id == u.id).delete(synchronize_session=False)
     # Clean up the user's auth tokens too, so no reset/verification rows dangle.
@@ -242,6 +263,8 @@ def admin_delete_org(org_id: str, request: Request, admin: User = Depends(get_ad
     o = db.get(Organization, org_id)
     if not o:
         raise HTTPException(status_code=404, detail="Organization not found.")
+    # Stop billing first: once the org is gone nobody can cancel its subscription.
+    _stop_billing(db, o.id)
     # Remove DISPOSABLE org-scoped data (no FK cascade in this schema). Financial
     # records — Payment, Invoice, Subscription — are deliberately RETAINED for
     # accounting / dispute-handling and invoice-number sequence integrity; the admin
@@ -253,6 +276,9 @@ def admin_delete_org(org_id: str, request: Request, admin: User = Depends(get_ad
                   PromptGapAnalysis):
         db.query(model).filter(model.organization_id == o.id).delete(synchronize_session=False)
     db.query(ScheduledJob).filter(ScheduledJob.organization_id == o.id).delete(synchronize_session=False)
+    # Money already spent still counts toward the month: keep the rows, drop the link.
+    db.query(AiUsage).filter(AiUsage.organization_id == o.id).update(
+        {AiUsage.organization_id: None}, synchronize_session=False)
     db.delete(o)
     db.commit()
     audit.record(db, actor=admin, action=audit.DELETE_ORG, target_type="organization", target_id=org_id,
@@ -404,6 +430,12 @@ def admin_delete_monitor(monitor_id: str, request: Request, admin: User = Depend
 @router.get("/analytics")
 def admin_analytics(db: Session = Depends(get_db)):
     return analytics_svc.analytics(db)
+
+
+@router.get("/ai-usage")
+def admin_ai_usage(db: Session = Depends(get_db)):
+    """This month's AI calls, tokens and known cost, against the configured limits."""
+    return ai_usage.month_summary(db)
 
 
 @router.get("/system")

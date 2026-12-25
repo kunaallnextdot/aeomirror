@@ -16,6 +16,7 @@ from app.api import (
     routes_optimization, routes_page_intelligence, routes_page_opportunities, routes_search_console, routes_tracking, routes_url_intelligence,
 )
 from app.config import settings
+from app.core import ai_usage
 from app.core.observability import (
     RequestLoggingMiddleware, SecurityHeadersMiddleware, configure_logging,
     init_error_tracking,
@@ -32,6 +33,8 @@ async def lifespan(app: FastAPI):
     # Startup. Uvicorn handles SIGTERM and drains in-flight requests
     # (see --timeout-graceful-shutdown in the production entrypoint).
     logger.info("startup env=%s", settings.environment)
+    for model in ai_usage.unpriced_models():
+        logger.error("AI is blocked: no price is known for model %s. Add it to AI_TOKEN_PRICES_JSON.", model)
     # Background coordinator candidate (Phase 7). Every uvicorn worker starts one, but
     # a database lease elects a single leader across all processes and instances, and
     # only it runs jobs (app/monitoring/leader.py). Disabled under tests and when

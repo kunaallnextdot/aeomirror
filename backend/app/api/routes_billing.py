@@ -15,11 +15,11 @@ from sqlalchemy.orm import Session
 from app.api.deps import AuthContext, get_context, require_permission
 from app.billing import entitlements, service
 from app.billing.providers import get_provider
-from app.billing.providers.base import WebhookError
+from app.billing.providers.base import ProviderError, WebhookError
 from app.config import settings
-from app.db.models import Invoice, Payment, Plan, Subscription
+from app.db.models import ROLE_ADMIN, ROLE_OWNER, Invoice, Payment, Plan, Subscription
 from app.db.session import get_db
-from app.schemas.billing import CheckoutRequest, DevCompleteRequest
+from app.schemas.billing import CancelRequest, CheckoutRequest, DevCompleteRequest
 
 router = APIRouter(prefix="/billing", tags=["billing"])
 
@@ -31,14 +31,18 @@ def _plan_out(p: Plan) -> dict:
             "features": p.features or [], "sort_order": p.sort_order}
 
 
-def _sub_out(s: Subscription | None) -> dict | None:
+def _sub_out(s: Subscription | None, *, can_pay: bool = False) -> dict | None:
     if not s:
         return None
     return {"id": s.id, "plan_code": s.plan_code, "status": s.status,
             "cancel_at_period_end": s.cancel_at_period_end,
             "current_period_start": s.current_period_start,
             "current_period_end": s.current_period_end,
-            "canceled_at": s.canceled_at, "provider": s.provider}
+            "canceled_at": s.canceled_at, "provider": s.provider,
+            # A failed renewal: Pro lasts until grace_ends_at. The invoice page shows billing
+            # details, so only people who manage billing get its link.
+            "grace_ends_at": entitlements.grace_ends_at(s),
+            "payment_url": s.payment_url if can_pay else None}
 
 
 def _payment_out(p: Payment) -> dict:
@@ -77,9 +81,10 @@ def get_subscription(ctx: AuthContext = Depends(get_context), db: Session = Depe
             "scans": entitlements.scan_quota(db, org_id),
             "monitors": entitlements.monitor_quota(db, org_id),
             "compares": entitlements.compare_quota(db, org_id),
+            "answer_tracking": entitlements.answer_tracking_quota(db, org_id),
             "bulk_trial": {"available": entitlements.bulk_trial_available(db, org_id)},
         },
-        "subscription": _sub_out(sub),
+        "subscription": _sub_out(sub, can_pay=ctx.role in (ROLE_OWNER, ROLE_ADMIN)),
     }
 
 
@@ -143,22 +148,36 @@ async def webhook(provider_name: str, request: Request, db: Session = Depends(ge
 
 # ------------------------------- subscription management -------------------------------
 @router.patch("/subscription/cancel")
-def cancel(ctx: AuthContext = Depends(require_permission("org:update")),
+def cancel(body: CancelRequest | None = None,
+           ctx: AuthContext = Depends(require_permission("org:update")),
            db: Session = Depends(get_db)):
+    """Cancel at the payment provider, at period end (default) or immediately."""
+    if not ctx.org:
+        raise HTTPException(status_code=404, detail="No organization for this account.")
     try:
-        sub = service.cancel_subscription(db, ctx.org)
+        sub = service.cancel_subscription(db, ctx.org, at_period_end=body.at_period_end if body else True)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except ProviderError:
+        raise HTTPException(status_code=502, detail=(
+            "We couldn't confirm the cancellation with our payment provider, so your "
+            "subscription may still be active. Please try again, or contact support."))
     return {"ok": True, "subscription": _sub_out(sub)}
 
 
 @router.patch("/subscription/resume")
 def resume(ctx: AuthContext = Depends(require_permission("org:update")),
            db: Session = Depends(get_db)):
+    if not ctx.org:
+        raise HTTPException(status_code=404, detail="No organization for this account.")
     try:
         sub = service.resume_subscription(db, ctx.org)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except ProviderError:
+        raise HTTPException(status_code=502, detail=(
+            "We couldn't resume the subscription with our payment provider, so it is still "
+            "set to cancel. Please try again, or contact support."))
     return {"ok": True, "subscription": _sub_out(sub)}
 
 

@@ -18,12 +18,15 @@ from urllib.parse import urlparse
 
 from sqlalchemy.orm import Session
 
+from app.billing import entitlements
 from app.config import settings
+from app.core import ai_usage
 from app.db.models import (
     RUN_COMPLETED, RUN_FAILED, RUN_PARTIAL, RUN_RUNNING,
     Monitor, PromptResult, PromptRun, PromptSet, TrackedPrompt,
 )
 
+from . import metering
 from . import providers as provider_registry
 from .providers import ProviderError, is_transient
 
@@ -88,10 +91,13 @@ async def _one_call(provider, prompt: TrackedPrompt, *, run_index: int,
     async with sem:
         for attempt in range(2):        # initial try + at most one retry
             try:
-                res = await provider.query(prompt.text, timeout=timeout, search=search)
+                res = await metering.query(provider, prompt.text, timeout=timeout, search=search)
                 rec.update(raw_response=res.text, text=res.text or "", citations=res.citations,
                            latency_ms=res.latency_ms, token_usage=res.tokens,
                            model=res.model or provider.model, ok=True, error=None)
+                return rec
+            except ai_usage.LimitReached as exc:
+                rec["error"] = f"{provider.name}:not called, AI limit reached ({exc.reason})"
                 return rec
             except ProviderError as exc:
                 # Retry ONCE on transient failures (timeout / connection / 429 / 5xx),
@@ -118,6 +124,22 @@ async def _run_calls(specs: list[tuple], *, sem: asyncio.Semaphore, search: bool
 
 # --------------------------- orchestration ---------------------------
 async def execute_run(db: Session, run: PromptRun) -> PromptRun:
+    """Execute a prepared run (see _execute). If it breaks off part-way the run is closed as
+    failed before the error propagates, so it doesn't block the set as "in progress"."""
+    run_id = run.id
+    try:
+        with ai_usage.context(run.organization_id, "answer_tracking"):
+            return await _execute(db, run)
+    except BaseException:       # including cancellation when a client or worker goes away
+        db.rollback()
+        db.query(PromptRun).filter(PromptRun.id == run_id, PromptRun.status == RUN_RUNNING).update(
+            {PromptRun.status: RUN_FAILED, PromptRun.completed_at: datetime.utcnow()},
+            synchronize_session=False)
+        db.commit()
+        raise
+
+
+async def _execute(db: Session, run: PromptRun) -> PromptRun:
     """Execute a prepared run to completion. Persists every result (successes AND
     failures), accumulates estimated cost, and sets the final status. Never raises for
     an individual call failure; the run is `partial` when some calls fail."""
@@ -131,7 +153,7 @@ async def execute_run(db: Session, run: PromptRun) -> PromptRun:
                .filter(TrackedPrompt.prompt_set_id == run.prompt_set_id,
                        TrackedPrompt.is_active.is_(True))
                .order_by(TrackedPrompt.created_at)
-               .all())[:settings.answer_tracking_max_prompts]
+               .all())[:entitlements.answer_tracking_access(db, run.organization_id)["max_prompts"]]
     providers = provider_registry.enabled_providers()
     search = settings.answer_tracking_enable_search
     runs_per = max(1, settings.answer_tracking_runs_per_prompt)

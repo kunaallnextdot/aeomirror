@@ -21,7 +21,7 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.core import ai
+from app.core import ai, ai_usage, inflight
 from app.db.models import (
     USAGE_PAGE_SUGGESTIONS, USAGE_URL_AI_ANALYSIS, CrawlUrl, PageSuggestion, PageValueScore, UsageEvent,
 )
@@ -167,20 +167,32 @@ def generate(db: Session, *, org_id: str, monitor_id: str, row: CrawlUrl, score:
     if _calls_today(db, org_id) >= ORG_DAILY_LIMIT or _calls_today(db) >= settings.url_crawl_ai_daily_cap:
         raise SuggestionUnavailable("Today's AI suggestion limit has been reached. Try again tomorrow.", 429)
     candidates = _link_candidates(db, score)
-    text, usage = ai.complete_with_usage(_SYSTEM, _prompt(row, score, analysis, candidates),
-                                         max_tokens=settings.url_intel_ai_max_tokens + 600,
-                                         timeout=settings.url_intel_ai_timeout_seconds)
-    db.add(UsageEvent(organization_id=org_id, kind=USAGE_PAGE_SUGGESTIONS))
-    db.commit()
-    parsed = ai.parse_json(text)
-    result = validate(parsed, row=row, candidates=candidates) if parsed else None
-    if result is None:
-        raise SuggestionUnavailable("The AI response couldn't be used. Please try again.", 502)
-    s = PageSuggestion(organization_id=org_id, monitor_id=monitor_id, normalized_key=row.normalized_key,
-                       crawl_url_id=row.id, content_fingerprint=row.content_fingerprint or "",
-                       suggestions=result, model_used=settings.ai_model,
-                       tokens_input=(usage or {}).get("input"), tokens_output=(usage or {}).get("output"),
-                       requested_by_user_id=user_id, created_at=datetime.utcnow())
-    db.add(s)
-    db.commit()
-    return s, False
+    key = f"page-suggestion:{monitor_id}:{row.normalized_key}"
+    with inflight.single_flight(key, 2 * settings.url_intel_ai_timeout_seconds + 15) as mine:
+        if not mine:
+            raise SuggestionUnavailable("Suggestions for this page are already being written. "
+                                        "Try again in a moment.", 409)
+        hit = cached(db, monitor_id, row)       # finished while we were getting here
+        if hit:
+            return hit, True
+        with ai_usage.context(org_id, "page_suggestions") as tally:
+            text, usage = ai.complete_with_usage(_SYSTEM, _prompt(row, score, analysis, candidates),
+                                                 max_tokens=settings.url_intel_ai_max_tokens + 600,
+                                                 timeout=settings.url_intel_ai_timeout_seconds,
+                                                 retry_timeouts=False)
+        if tally.blocked:       # nothing was sent, so it doesn't count toward today's limit
+            raise SuggestionUnavailable("The AI usage limit has been reached. Try again later.", 429)
+        db.add(UsageEvent(organization_id=org_id, kind=USAGE_PAGE_SUGGESTIONS))
+        db.commit()
+        parsed = ai.parse_json(text)
+        result = validate(parsed, row=row, candidates=candidates) if parsed else None
+        if result is None:
+            raise SuggestionUnavailable("The AI response couldn't be used. Please try again.", 502)
+        s = PageSuggestion(organization_id=org_id, monitor_id=monitor_id, normalized_key=row.normalized_key,
+                           crawl_url_id=row.id, content_fingerprint=row.content_fingerprint or "",
+                           suggestions=result, model_used=settings.ai_model,
+                           tokens_input=(usage or {}).get("input"), tokens_output=(usage or {}).get("output"),
+                           requested_by_user_id=user_id, created_at=datetime.utcnow())
+        db.add(s)
+        db.commit()
+        return s, False

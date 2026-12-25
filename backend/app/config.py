@@ -9,10 +9,23 @@ See INTEGRATIONS.md (A1 Postgres, A3 Redis, B1 Email) and PHASE_1_*.md.
 """
 from __future__ import annotations
 
+import json
 from urllib.parse import urlparse
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+# Published first-party API prices in USD per million tokens (web search: per 1,000 searches),
+# read from https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-25. Check them
+# when changing models. Models whose price depends on prompt length are left out on purpose.
+DEFAULT_AI_TOKEN_PRICES: dict[str, dict] = {
+    "claude-haiku-4-5": {"input": 1.0, "output": 5.0, "web_search_per_1000": 10.0},
+    "claude-sonnet-4-6": {"input": 3.0, "output": 15.0, "web_search_per_1000": 10.0},
+    "claude-sonnet-5": {"input": 2.0, "output": 10.0, "web_search_per_1000": 10.0},
+    "claude-sonnet-5-6": {"input": 2.0, "output": 10.0, "web_search_per_1000": 10.0},
+    "claude-opus-5-6": {"input": 4.0, "output": 20.0, "web_search_per_1000": 10.0},
+}
 
 
 class Settings(BaseSettings):
@@ -34,6 +47,11 @@ class Settings(BaseSettings):
     # job heartbeats and lease renewals — never shared with API requests.
     db_background_pool_size: int = 2
     db_background_max_overflow: int = 3
+    # Separate pool for the AI usage ledger. A caller usually holds a connection already;
+    # if the ledger needed a second one from the same pool, busy requests would wait on
+    # each other.
+    db_ledger_pool_size: int = 1
+    db_ledger_max_overflow: int = 2
 
     # --- fetch limits ---
     fetch_timeout_seconds: int = 12          # total request budget
@@ -168,6 +186,20 @@ class Settings(BaseSettings):
     # Cost + abuse guardrails for the AI narrative (now available on ALL plans):
     ai_free_monthly_narratives: int = 2     # per-org AI narratives / calendar month (Free tier)
     ai_global_daily_calls: int = 500        # hard ceiling on AI narrative calls / day, all orgs
+    # Spending limits (app/core/ai_usage.py), per calendar month in UTC. "off" = no limit;
+    # blank = the default. While one is on, a call whose price is unknown is refused rather
+    # than counted as free.
+    ai_monthly_spend_limit_usd: float | None = 100.0      # whole platform
+    ai_org_monthly_spend_limit_usd: float | None = 5.0    # each organization
+    # USD per MILLION tokens, by exact model name, e.g.
+    # {"model-name": {"input": 1.0, "output": 5.0, "web_search_per_1000": 10}}
+    # Added to (and overriding) DEFAULT_AI_TOKEN_PRICES above. Any other model is unpriced.
+    ai_token_prices_json: str = ""
+    # Direct Claude calls per org per day, all features except Answer Tracking (which has a
+    # monthly run quota). An abuse ceiling that works without prices.
+    ai_org_daily_call_limit: int = 500
+    # After a failed report narrative, wait this long before paying for another attempt.
+    ai_failure_cooldown_seconds: int = 600
     ai_require_verified_email_for_free: bool = True  # Free tier needs a verified email
     # Hard overall wall-clock budget for the interactive "Analyze content" endpoint
     # (page re-fetch + AI analysis). Past this the request returns 504 instead of
@@ -229,6 +261,20 @@ class Settings(BaseSettings):
     answer_tracking_query_timeout_seconds: int = 60  # per-call wall-clock cap
     answer_tracking_min_run_interval_hours: int = 72  # dedupe: min gap between runs of one set
     answer_tracking_monthly_run_limit: int = 8     # per-org runs / calendar month (config only, NOT a plan tier)
+    # Plan gating on top of the limit above: scheduled runs and re-analysis are Pro only.
+    free_monthly_answer_tracking_runs: int = 1     # manual runs / calendar month (Free)
+    free_answer_tracking_max_prompts: int = 5      # active prompts in one Free run
+    answer_tracking_monthly_reanalysis_limit: int = 8   # per-org re-analyses / calendar month
+    # A run still pending/running after this long is treated as crashed. Until then it blocks
+    # a second run of the same prompt set.
+    answer_tracking_inflight_timeout_minutes: int = 60
+    # Per scheduler pass, so tracking can't hold up scans and crawls for long.
+    answer_tracking_scheduled_batch_size: int = 3
+    answer_tracking_extraction_batch_size: int = 5
+    # After a scheduled run (even a failed one), wait this long before scheduling another.
+    answer_tracking_schedule_retry_hours: int = 24
+    # Billed searches Claude may make for one answer. 0 = no cap.
+    answer_tracking_anthropic_max_searches: int = 5
     answer_tracking_enable_search: bool = True      # record search_enabled per result from this
     # Providers enabled for a run (comma-separated). A provider listed here but missing its
     # API key or model is logged at WARNING and skipped — never crashes, never silently runs
@@ -310,6 +356,8 @@ class Settings(BaseSettings):
     stripe_webhook_secret: str | None = None    # signs incoming webhooks
     stripe_price_pro: str | None = None         # Stripe price id for the Pro plan
     billing_currency: str = "usd"
+    # After a renewal payment fails, keep Pro this long while the provider retries the card.
+    billing_grace_period_days: int = Field(default=7, ge=0)
     pro_price_cents: int = 2900                 # $29 / month
     report_price_cents: int = 900               # $9 one-time full report
     # Plan limits. A "scan job" is one user-initiated scan (single-page today; a
@@ -333,6 +381,43 @@ class Settings(BaseSettings):
     public_report_include_ai: bool = True       # include the (stripped) persisted AI narrative in public payloads
     public_report_max_per_window: int = 30      # per-IP reads allowed per window (anti-scraping)
     public_report_rate_window_seconds: int = 60
+
+    @property
+    def ai_token_prices(self) -> dict[str, dict]:
+        """Default prices plus AI_TOKEN_PRICES_JSON. Validated at startup (_validate_ai_prices)."""
+        own = json.loads(self.ai_token_prices_json) if self.ai_token_prices_json.strip() else {}
+        return {**DEFAULT_AI_TOKEN_PRICES, **own}
+
+    @field_validator("ai_monthly_spend_limit_usd", "ai_org_monthly_spend_limit_usd", mode="before")
+    @classmethod
+    def _parse_spend_limit(cls, value, info):
+        """Blank keeps the default, so an empty variable can't silently remove a limit."""
+        if isinstance(value, str):
+            value = value.strip().lower()
+            if value == "off":
+                return None
+            if not value:
+                return cls.model_fields[info.field_name].default
+        if value is not None and not 0 <= float(value) < float("inf"):
+            raise ValueError('must be a number of USD, 0 or more, or "off"')
+        return value
+
+    @model_validator(mode="after")
+    def _validate_ai_prices(self) -> "Settings":
+        """A typo here would quietly disable cost limits, so refuse to start instead."""
+        try:
+            prices = self.ai_token_prices
+            ok = isinstance(prices, dict) and all(
+                isinstance(p, dict) and {"input", "output"} <= set(p) <= {"input", "output", "web_search_per_1000"}
+                and all(isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 for v in p.values())
+                and p["input"] > 0 and p["output"] > 0      # zero would mean "free"
+                for p in prices.values())
+        except (ValueError, TypeError):
+            ok = False
+        if not ok:
+            raise ValueError('AI_TOKEN_PRICES_JSON must look like {"model": {"input": 1.0, "output": 5.0, '
+                             '"web_search_per_1000": 10}} with USD per million tokens, above zero.')
+        return self
 
     @property
     def stripe_configured(self) -> bool:
@@ -429,6 +514,8 @@ class Settings(BaseSettings):
     # queued/retried) for the rest of the day; the crawl itself still completes with
     # deterministic-only evidence for the skipped templates.
     url_crawl_ai_daily_cap: int = 300
+    # One org's share of that ceiling, so a single large crawl can't use up everyone's.
+    url_crawl_ai_org_daily_cap: int = 150
     # A template's AI analysis is reused (not re-run) while its content fingerprint is
     # unchanged and the existing finding is within this freshness window.
     url_crawl_ai_cache_days: int = 14
@@ -444,6 +531,9 @@ class Settings(BaseSettings):
     # off to run scans from a separate worker process instead (future scaling).
     scheduler_enabled: bool = True
     scheduler_interval_seconds: int = 30      # how often the worker ticks
+    # Pause between passes while the job queue still has work (a full batch was just run).
+    # Short, but not zero: jobs share the web process with the API.
+    scheduler_backlog_interval_seconds: int = 5
     scheduler_batch_size: int = 5             # max jobs drained per tick
     monitor_job_max_attempts: int = 3         # retries for a failed scan job
     monitor_job_retry_backoff_seconds: int = 120

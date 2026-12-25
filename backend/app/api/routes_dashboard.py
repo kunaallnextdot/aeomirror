@@ -12,10 +12,12 @@ signal scores, issues, recommendations, evidence, scanner version, duration).
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -24,11 +26,12 @@ from app.config import settings
 from app.api.routes_scan import (
     _client_ip, _ip_hash, _normalize, build_scan_response, run_scan, scan_slot,
 )
+from app.core import ai_usage, inflight
 from app.core.cache import rate_limiter
 from app.core.fetch import fetch
 from app.core.ssrf import UnsafeUrlError, validate_url
 from app.db.models import USAGE_COMPARE, AiContentInsight, MonitorHistory, Scan, Verification
-from app.db.session import get_db
+from app.db.session import SessionLocal, get_db
 from app.scanner.signals.base import SignalContext, status_from_score
 from app.schemas.dashboard import CompareRequest, DashboardSummary, ScanSummary, VerifyRequest
 from app.schemas.scan import ScanResponse
@@ -176,6 +179,16 @@ def list_content_insights(scan_id: str,
     return {"insights": [{"page_url": r.page_url, "data": r.data} for r in rows]}
 
 
+logger = logging.getLogger("aeomirror.dashboard")
+_insight_tasks: set[asyncio.Task] = set()
+
+
+def _insight_done(task: asyncio.Task) -> None:
+    _insight_tasks.discard(task)
+    if not task.cancelled() and (exc := task.exception()) and not isinstance(exc, HTTPException):
+        logger.error("content insight failed: %s", type(exc).__name__)
+
+
 @router.post("/scans/{scan_id}/content-insights")
 async def create_content_insight(scan_id: str, body: ContentInsightsRequest,
                                  ctx: AuthContext = Depends(require_permission("report:view")),
@@ -193,50 +206,84 @@ async def create_content_insight(scan_id: str, body: ContentInsightsRequest,
     if body.page_url and body.page_url not in _known_page_urls(scan):
         raise HTTPException(status_code=422, detail="That page is not part of this scan.")
 
-    cached = (db.query(AiContentInsight)
-              .filter(AiContentInsight.scan_id == scan_id,
-                      AiContentInsight.page_url == target).first())
-    if cached:
-        return {"scan_id": scan_id, "page_url": target, "cached": True, "insights": cached.data}
+    def _cached():
+        row = (db.query(AiContentInsight)
+               .filter(AiContentInsight.scan_id == scan_id,
+                       AiContentInsight.page_url == target).first())
+        return row and {"scan_id": scan_id, "page_url": target, "cached": True, "insights": row.data}
+
+    if hit := _cached():
+        return hit
 
     try:
         safe_url = validate_url(target)
     except UnsafeUrlError as e:
         raise HTTPException(status_code=422, detail=str(e))
 
-    async def _fetch_and_analyze():
-        # The page was already fetched successfully during the scan, so this
-        # interactive re-fetch uses a reduced retry budget (not the scanner's global
-        # fetch_retry_count). SSRF revalidation on every hop is unchanged.
+    org_id = ctx.org_id
+    key = f"content-insight:{scan_id}:{target}"
+
+    async def _analyze_and_store(token):
+        """Runs to the end even if the request gives up on it, so an analysis that was paid
+        for is saved and the next request gets it for free. Owns the claim on this page."""
         try:
-            page = await fetch(safe_url, retries=0)
-        except Exception:
-            raise HTTPException(status_code=400, detail="Could not fetch that page to analyze.")
-        text = SignalContext(page).text
-        from app.scanner import ai_content
-        # Shorter interactive AI timeout so a retry fits the budget. NOTE: if the budget
-        # below times out, this threadpool thread can't be force-cancelled (sync SDK) —
-        # but the AI call is capped at content_insight_ai_timeout_seconds per attempt, so
-        # any orphaned call self-terminates quickly rather than burning tokens unbounded.
-        return await run_in_threadpool(
-            ai_content.analyze_content, text, url=target,
-            timeout=settings.content_insight_ai_timeout_seconds,
-            max_tokens=settings.content_insight_ai_max_tokens)
+            # The page was already fetched successfully during the scan, so this
+            # interactive re-fetch uses a reduced retry budget (not the scanner's global
+            # fetch_retry_count). SSRF revalidation on every hop is unchanged.
+            try:
+                page = await fetch(safe_url, retries=0)
+            except Exception:
+                raise HTTPException(status_code=400, detail="Could not fetch that page to analyze.")
+            text = SignalContext(page).text
+            from app.scanner import ai_content
+            # A single attempt when it times out: that one may already be billed.
+            with ai_usage.context(org_id, "content_insight"):
+                insights = await run_in_threadpool(
+                    ai_content.analyze_content, text, url=target,
+                    timeout=settings.content_insight_ai_timeout_seconds,
+                    max_tokens=settings.content_insight_ai_max_tokens)
+            if insights:
+                with SessionLocal() as own:     # the request's session may be gone by now
+                    own.add(AiContentInsight(scan_id=scan_id, organization_id=org_id,
+                                             page_url=target, data=insights))
+                    try:
+                        own.commit()
+                    except IntegrityError:      # stored meanwhile: one row per page is enough
+                        own.rollback()
+            return insights
+        finally:
+            inflight.release(key, token)
+
+    # One analysis of a page at a time: a double click, or a retry after a timeout, must not
+    # pay twice. The claim outlasts the longest possible analysis.
+    token = inflight.acquire(key, settings.content_insight_budget_seconds
+                             + settings.content_insight_ai_timeout_seconds + 30)
+    if token is None:
+        raise HTTPException(status_code=409, detail=(
+            "This page is still being analyzed. Please check back in a moment."))
+    try:
+        hit = _cached()        # finished while we were getting here
+    except Exception:
+        inflight.release(key, token)
+        raise
+    if hit:
+        inflight.release(key, token)
+        return hit
+    task = asyncio.create_task(_analyze_and_store(token))
+    _insight_tasks.add(task)            # the event loop itself keeps only a weak reference
+    task.add_done_callback(_insight_done)
 
     # Hard overall deadline: return 504 rather than run long enough for an upstream
     # proxy to sever the connection (which the browser reports as "backend unreachable").
     try:
-        insights = await asyncio.wait_for(
-            _fetch_and_analyze(), timeout=settings.content_insight_budget_seconds)
+        insights = await asyncio.wait_for(asyncio.shield(task),
+                                          timeout=settings.content_insight_budget_seconds)
     except asyncio.TimeoutError:
-        raise HTTPException(status_code=504,
-            detail="Analyzing this page took too long. Please try again in a moment.")
+        raise HTTPException(status_code=504, detail=(
+            "This page is taking longer than usual. We're still working on it: try again in a "
+            "minute to see the result."))
     if not insights:
         raise HTTPException(status_code=503, detail="AI analysis is temporarily unavailable.")
-
-    db.add(AiContentInsight(scan_id=scan_id, organization_id=ctx.org_id,
-                            page_url=target, data=insights))
-    db.commit()
     return {"scan_id": scan_id, "page_url": target, "cached": False, "insights": insights}
 
 

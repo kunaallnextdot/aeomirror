@@ -29,15 +29,19 @@ import logging
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.core import ai_usage, inflight
 from app.db.models import (
-    EXTRACTION_COMPLETE, EXTRACTION_FAILED, EXTRACTION_RUNNING,
+    _RUN_TERMINAL, EXTRACTION_COMPLETE, EXTRACTION_FAILED, EXTRACTION_PENDING, EXTRACTION_RUNNING,
     Monitor, PromptResult, PromptResultAnalysis, PromptRun, PromptSet, TrackedPrompt,
 )
 
+from . import metering
 from . import providers as provider_registry
 
 log = logging.getLogger("app.answer_tracking.extraction")
 
+# How long one process may hold a run's analysis. If it is killed, another resumes after this.
+_CLAIM_SECONDS = 3600
 _SENTIMENTS = ("positive", "neutral", "negative")
 
 
@@ -204,7 +208,8 @@ def _failed(model: str, raw_output: str | None) -> dict:
 
 # --------------------------- one extraction ---------------------------
 async def extract_one(provider, brand: dict, result: PromptResult, prompt_text: str) -> dict:
-    """One LLM extraction with a single retry on unparseable/failed output. Never raises."""
+    """One LLM extraction with a single retry on unparseable/failed output. Raises only
+    ai_usage.LimitReached: not analysed because of a spending limit is not a failed analysis."""
     timeout = settings.answer_tracking_query_timeout_seconds
     model = getattr(provider, "model", settings.answer_tracking_extraction_model_resolved)
     raw_last: str | None = None
@@ -213,8 +218,10 @@ async def extract_one(provider, brand: dict, result: PromptResult, prompt_text: 
         prompt = build_extraction_prompt(brand, prompt_text, result.raw_response or "",
                                          strict=attempt > 0)
         try:
-            res = await provider.query(prompt, timeout=timeout)
+            res = await metering.query(provider, prompt, timeout=timeout)
             calls += 1
+        except ai_usage.LimitReached:
+            raise
         except Exception:   # noqa: BLE001 — a provider error is an extraction failure, not a negative
             calls += 1
             raw_last = None
@@ -231,10 +238,14 @@ async def extract_one(provider, brand: dict, result: PromptResult, prompt_text: 
 
 
 # --------------------------- run orchestration ---------------------------
-async def extract_for_run(db: Session, run: PromptRun) -> dict:
-    """Analyse every usable answer of a run. Writes prompt_result_analysis rows (replacing
-    any prior ones for the run), adds extraction cost to the run, and sets extraction
-    status. Never raises for an individual row."""
+async def extract_for_run(db: Session, run: PromptRun, *, resume: bool = False,
+                          more_to_do: bool = False) -> dict:
+    """Analyse every usable answer of a run. Writes prompt_result_analysis rows, adds
+    extraction cost to the run, and sets extraction status. Never raises for an individual
+    row. Each analysis is saved as soon as it is paid for: with `resume` an interrupted pass
+    continues from there, otherwise prior rows are replaced. If a spending limit is reached
+    the run goes back to pending, keeping what is done. With `more_to_do` a finished run is
+    left running, for the caller to complete."""
     run.extraction_status = EXTRACTION_RUNNING
     db.commit()
 
@@ -243,9 +254,11 @@ async def extract_for_run(db: Session, run: PromptRun) -> dict:
     provider = provider_registry.extraction_provider()
 
     # Re-analysis safety: drop any prior analyses for this run first.
-    db.query(PromptResultAnalysis).filter(PromptResultAnalysis.run_id == run.id).delete(
-        synchronize_session=False)
-    db.commit()
+    prior = db.query(PromptResultAnalysis).filter(PromptResultAnalysis.run_id == run.id)
+    if not resume:
+        prior.delete(synchronize_session=False)
+        db.commit()
+    done = {a.result_id for a in prior.all()}
 
     if provider is None:
         run.extraction_status = EXTRACTION_FAILED
@@ -255,22 +268,18 @@ async def extract_for_run(db: Session, run: PromptRun) -> dict:
 
     results = db.query(PromptResult).filter(PromptResult.run_id == run.id).all()
     # Only rows with a usable answer body — answer-phase failures have nothing to analyse.
-    analyzable = [r for r in results if r.raw_response and not r.error]
+    analyzable = [r for r in results if r.raw_response and not r.error and r.id not in done]
     prompt_texts = {p.id: p.text for p in db.query(TrackedPrompt)
                     .filter(TrackedPrompt.prompt_set_id == run.prompt_set_id).all()}
 
     sem = asyncio.Semaphore(max(1, settings.answer_tracking_max_concurrency))
 
-    async def _one(r):
+    rate = provider_registry.rate_for(settings.answer_tracking_extraction_provider.strip().lower())
+
+    async def _one(r) -> int:
         async with sem:
             rec = await extract_one(provider, brand, r, prompt_texts.get(r.prompt_id, ""))
-        return r, rec
-
-    pairs = list(await asyncio.gather(*[_one(r) for r in analyzable])) if analyzable else []
-
-    calls = 0
-    for r, rec in pairs:
-        calls += rec["calls"]
+        # No await below: the tasks share this session, one at a time.
         db.add(PromptResultAnalysis(
             result_id=r.id, run_id=run.id, organization_id=run.organization_id,
             monitor_id=run.monitor_id,
@@ -281,38 +290,98 @@ async def extract_for_run(db: Session, run: PromptRun) -> dict:
             extraction_failed=rec["extraction_failed"], extraction_model=rec["extraction_model"],
             raw_output=rec["raw_output"],
         ))
-    rate = provider_registry.rate_for(settings.answer_tracking_extraction_provider.strip().lower())
-    run.estimated_cost_usd = round((run.estimated_cost_usd or 0.0) + calls * rate, 6)
-    run.extraction_status = EXTRACTION_COMPLETE
-    db.commit()
-    return {"run_id": run.id, "status": EXTRACTION_COMPLETE, "analyzed": len(pairs), "calls": calls}
+        run.estimated_cost_usd = round((run.estimated_cost_usd or 0.0) + rec["calls"] * rate, 6)
+        db.commit()
+        return rec["calls"]
+
+    with ai_usage.context(run.organization_id, "answer_tracking_analysis"):
+        # Let every started call finish before acting on an error: they are paid for.
+        out = await asyncio.gather(*[_one(r) for r in analyzable], return_exceptions=True)
+    errors = [e for e in out if isinstance(e, BaseException)]
+    calls = sum(n for n in out if isinstance(n, int))
+    unexpected = next((e for e in errors if not isinstance(e, ai_usage.LimitReached)), None)
+    if unexpected is not None:
+        raise unexpected
+    status = EXTRACTION_PENDING if errors else EXTRACTION_COMPLETE
+    if errors or not more_to_do:
+        run.extraction_status = status
+        db.commit()
+    return {"run_id": run.id, "status": status,
+            "analyzed": len(done) + len(analyzable) - len(errors), "calls": calls}
+
+
+async def analyse_run(db: Session, run: PromptRun, *, resume: bool = False) -> dict | None:
+    """Both analysis steps of a run: extraction, then gap-to-action for zero-mention prompts.
+    None when another process is already on it. If this breaks off, the run goes back to
+    pending and a later pass resumes it; if the process is killed, the same happens once the
+    claim expires (see run_pending_extractions)."""
+    from .gap_analysis import run_gap_analysis_for_run   # lazy: gap_analysis imports from here
+    run_id = run.id
+    with inflight.single_flight(f"answer-analysis:{run_id}", _CLAIM_SECONDS) as mine:
+        if not mine:
+            return None
+        try:
+            result = await extract_for_run(db, run, resume=resume, more_to_do=True)
+            gap = {}
+            if result["status"] == EXTRACTION_COMPLETE:
+                gap = await run_gap_analysis_for_run(db, run, resume=resume)
+                # Only now: a run cut off before this is resumed, suggestions included.
+                run.extraction_status = EXTRACTION_COMPLETE
+                db.commit()
+            return {**result, "gap_analyses": gap.get("generated", 0)}
+        except asyncio.CancelledError:
+            db.rollback()
+            db.query(PromptRun).filter(
+                PromptRun.id == run_id, PromptRun.extraction_status == EXTRACTION_RUNNING).update(
+                {PromptRun.extraction_status: EXTRACTION_PENDING}, synchronize_session=False)
+            db.commit()
+            raise
 
 
 async def run_pending_extractions(db: Session, keep_going=None) -> int:
     """Worker stage: analyse every run whose answer phase is terminal but whose extraction
-    is still pending. Per-run isolation — one failure never aborts the rest. Returns the
-    number of runs analysed."""
-    from app.db.models import _RUN_TERMINAL, EXTRACTION_PENDING
-
-    due = (db.query(PromptRun)
-           .filter(PromptRun.status.in_(_RUN_TERMINAL),
-                   PromptRun.extraction_status == EXTRACTION_PENDING)
-           .all())
-    from .gap_analysis import run_gap_analysis_for_run   # lazy: gap_analysis imports from here
-
-    done = 0
-    for run in due:
+    is still pending, or was cut off by a killed process. Per-run isolation: one failure
+    never aborts the rest. Returns the number of runs analysed."""
+    # RUNNING rows are either being worked on (their claim is held, so they are skipped) or
+    # abandoned.
+    due = (db.query(PromptRun.id, PromptRun.organization_id)
+           .filter(PromptRun.status.in_(_RUN_TERMINAL), PromptRun.run_mode == "provider_tracking",
+                   PromptRun.extraction_status.in_((EXTRACTION_PENDING, EXTRACTION_RUNNING)))
+           .order_by(PromptRun.created_at).all())
+    done = tried = 0
+    over_budget: set[str] = set()
+    for run_id, org_id in due:
+        if tried >= settings.answer_tracking_extraction_batch_size:
+            break
         if keep_going and not keep_going():   # lost the phase lease / shutting down
             break
+        # Out of budget: left pending, and analysed once the budget allows.
+        if org_id in over_budget:
+            continue
+        blocked = ai_usage.budget_block(db, org_id)
+        if blocked == "global_budget":
+            break
+        if blocked:
+            over_budget.add(org_id)
+            continue
+        run = db.get(PromptRun, run_id)
         try:
-            await extract_for_run(db, run)
-            await run_gap_analysis_for_run(db, run)   # gap-to-action for zero-mention prompts
-            done += 1
+            result = await analyse_run(db, run, resume=True)
+            if result is None:
+                continue
+            if result["status"] == EXTRACTION_PENDING:
+                over_budget.add(org_id)
+                # An org with too little left for even one call must not use up the batch:
+                # it would hold back everyone behind it until the month ends.
+                tried += result["calls"] > 0
+            else:
+                tried += 1
+                done += 1
         except Exception:   # noqa: BLE001 — isolate this run
-            log.exception("answer-tracking: extraction failed run=%s", run.id)
-            try:
-                run.extraction_status = EXTRACTION_FAILED
-                db.commit()
-            except Exception:   # noqa: BLE001
-                db.rollback()
+            tried += 1
+            log.exception("answer-tracking: extraction failed run=%s", run_id)
+            db.rollback()
+            db.query(PromptRun).filter(PromptRun.id == run_id).update(
+                {PromptRun.extraction_status: EXTRACTION_FAILED}, synchronize_session=False)
+            db.commit()
     return done

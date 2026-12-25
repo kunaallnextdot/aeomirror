@@ -31,7 +31,7 @@ from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.core import ai
+from app.core import ai, ai_usage
 from app.db.models import CrawlJob, CrawlUrl, USAGE_URL_AI_ANALYSIS, UrlFinding, UsageEvent
 
 ALLOWED_CATEGORIES = {
@@ -122,11 +122,11 @@ def _validate_ai_output(obj: dict) -> dict | None:
     return {k: obj[k].strip()[:2000] for k in required}
 
 
-def _ai_calls_today(db: Session) -> int:
+def _ai_calls_today(db: Session, org_id: str | None = None) -> int:
     day_start = datetime(datetime.utcnow().year, datetime.utcnow().month, datetime.utcnow().day)
-    return (db.query(UsageEvent)
-            .filter(UsageEvent.kind == USAGE_URL_AI_ANALYSIS, UsageEvent.created_at >= day_start)
-            .count())
+    q = db.query(UsageEvent).filter(UsageEvent.kind == USAGE_URL_AI_ANALYSIS,
+                                    UsageEvent.created_at >= day_start)
+    return (q.filter(UsageEvent.organization_id == org_id) if org_id else q).count()
 
 
 def _cached_finding(db: Session, org_id: str, template_id: str, fingerprint: str) -> UrlFinding | None:
@@ -179,14 +179,20 @@ def analyze_template(db: Session, job: CrawlJob, representative: CrawlUrl,
     # No key, no call: an unconfigured AI is never counted as an attempted analysis
     # (the overview reports "AI analysis did not run" from these counters).
     if settings.ai_enabled and job.ai_calls_total - job.ai_calls_cached < settings.url_crawl_ai_daily_cap \
-            and _ai_calls_today(db) < settings.url_crawl_ai_daily_cap:
-        text, usage = ai.complete_with_usage(
-            _SYSTEM_PROMPT, _evidence_summary(evidence),
-            max_tokens=settings.url_intel_ai_max_tokens,
-            timeout=settings.url_intel_ai_timeout_seconds,
-        )
-        job.ai_calls_total += 1
-        if job.organization_id:
+            and _ai_calls_today(db) < settings.url_crawl_ai_daily_cap \
+            and (not job.organization_id or _ai_calls_today(db, job.organization_id)
+                 < settings.url_crawl_ai_org_daily_cap):
+        with ai_usage.context(job.organization_id, "url_analysis") as tally:
+            text, usage = ai.complete_with_usage(
+                _SYSTEM_PROMPT, _evidence_summary(evidence),
+                max_tokens=settings.url_intel_ai_max_tokens,
+                timeout=settings.url_intel_ai_timeout_seconds,
+            )
+        # A call our own spending limit refused is not an analysis: it must not use up the
+        # daily allowance that all orgs share.
+        if not tally.blocked:
+            job.ai_calls_total += 1
+        if job.organization_id and not tally.blocked:
             db.add(UsageEvent(organization_id=job.organization_id, kind=USAGE_URL_AI_ANALYSIS))
         parsed = ai.parse_json(text)
         if parsed:

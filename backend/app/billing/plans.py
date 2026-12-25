@@ -81,6 +81,10 @@ ENTITLEMENTS = {
         "monitor_limit": settings.free_monitor_limit,
         "compare_limit": settings.free_monthly_compares,
         "share_limit": settings.free_share_limit,   # concurrent active public share links
+        # Answer Tracking: a small manual allowance, nothing recurring.
+        "answer_tracking_scheduled": False, "answer_tracking_reanalyse": False,
+        "answer_tracking_monthly_runs": settings.free_monthly_answer_tracking_runs,
+        "answer_tracking_max_prompts": settings.free_answer_tracking_max_prompts,
     },
     PLAN_PRO: {
         "plan": PLAN_PRO, "monitoring": True, "downloads": True, "team": True,
@@ -96,6 +100,9 @@ ENTITLEMENTS = {
         "scan_limit": settings.pro_monthly_scan_jobs, "history_limit": None,
         "monitor_limit": settings.pro_monitor_limit, "compare_limit": None,
         "share_limit": None,                        # Pro: unlimited active share links
+        # Runs: no plan limit of its own, so ANSWER_TRACKING_MONTHLY_RUN_LIMIT applies.
+        "answer_tracking_scheduled": True, "answer_tracking_reanalyse": True,
+        "answer_tracking_monthly_runs": None, "answer_tracking_max_prompts": None,
     },
 }
 
@@ -110,6 +117,8 @@ ALL_ACCESS = {
     "answer_simulator_full_evidence": True,
     "scan_limit": None, "history_limit": None, "monitor_limit": None, "compare_limit": None,
     "share_limit": None,
+    "answer_tracking_scheduled": True, "answer_tracking_reanalyse": True,
+    "answer_tracking_monthly_runs": None, "answer_tracking_max_prompts": None,
 }
 
 

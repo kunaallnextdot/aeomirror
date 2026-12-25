@@ -4,17 +4,17 @@ full access — subscriptions/payments still record, only gating is bypassed.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import Session
 
 from app.billing.plans import ALL_ACCESS, ENTITLEMENTS, PLAN_FREE, PLAN_PRO
 from app.config import settings
 from app.db.models import (
-    KIND_ONE_TIME_REPORT, PAY_SUCCEEDED, SUB_ACTIVE, SUB_PAST_DUE, USAGE_AI_NARRATIVE,
-    USAGE_COMPARE, USAGE_SCAN_JOB, Monitor, Organization, Payment, Subscription,
-    UsageEvent,
+    KIND_ONE_TIME_REPORT, PAY_SUCCEEDED, RUN_FAILED, SUB_ACTIVE, SUB_PAST_DUE, USAGE_AI_NARRATIVE,
+    USAGE_ANSWER_TRACKING_REANALYSIS, USAGE_ANSWER_TRACKING_RUN, USAGE_COMPARE, USAGE_SCAN_JOB,
+    Monitor, Organization, Payment, PromptRun, Subscription, UsageEvent,
 )
 
 
@@ -28,19 +28,37 @@ def _day_start() -> datetime:
     return datetime(now.year, now.month, now.day)
 
 
+def grace_ends_at(sub: Subscription | None) -> datetime | None:
+    """When Pro ends for a subscription whose renewal failed; None when no grace applies."""
+    if not sub or sub.status != SUB_PAST_DUE or not sub.past_due_since:
+        return None
+    return sub.past_due_since + timedelta(days=settings.billing_grace_period_days)
+
+
+def grants_access(now: datetime | None = None):
+    """SQL condition for a subscription that gives its plan: paid, or in its grace period."""
+    since = (now or datetime.utcnow()) - timedelta(days=settings.billing_grace_period_days)
+    return or_(Subscription.status == SUB_ACTIVE,
+               and_(Subscription.status == SUB_PAST_DUE, Subscription.past_due_since > since))
+
+
 def active_subscription(db: Session, org_id: str) -> Subscription | None:
+    """The subscription that decides the org's plan: a paid one, then one in its
+    grace period, then any past-due one (an accidental second checkout can leave two)."""
     if not org_id:
         return None
     return (db.query(Subscription)
             .filter(Subscription.organization_id == org_id,
                     Subscription.status.in_((SUB_ACTIVE, SUB_PAST_DUE)))
-            .order_by(Subscription.created_at.desc())
+            .order_by(case((Subscription.status == SUB_ACTIVE, 0), (grants_access(), 1), else_=2),
+                      Subscription.created_at.desc())
             .first())
 
 
 def current_plan(db: Session, org_id: str) -> str:
     sub = active_subscription(db, org_id)
-    if sub and sub.status == SUB_ACTIVE:
+    ends = grace_ends_at(sub)
+    if sub and (sub.status == SUB_ACTIVE or (ends and datetime.utcnow() < ends)):
         return sub.plan_code
     return PLAN_FREE
 
@@ -103,6 +121,58 @@ def answer_simulator_access(db: Session, org_id: str | None) -> dict:
         "llm_step": bool(ent.get("answer_simulator_llm_step")),
         "full_evidence": bool(ent.get("answer_simulator_full_evidence")),
     }
+
+
+def _answer_tracking_limit(ent: dict) -> int | None:
+    """Live runs per month: the plan's allowance, never above the operational limit."""
+    limits = [n for n in (ent.get("answer_tracking_monthly_runs"),
+                          settings.answer_tracking_monthly_run_limit) if n is not None]
+    return min(limits) if limits else None
+
+
+def answer_tracking_access(db: Session, org_id: str | None) -> dict:
+    """{"scheduled": bool, "reanalyse": bool, "monthly_runs": int|None, "plan_limited": bool,
+    "max_prompts": int, "prompts_plan_limited": bool}. `*plan_limited`: the plan, not the
+    operational limit, is what caps this org, so upgrading would raise it."""
+    ent = entitlements(db, org_id)
+    limit, ceiling = _answer_tracking_limit(ent), settings.answer_tracking_monthly_run_limit
+    prompts, most = ent.get("answer_tracking_max_prompts"), settings.answer_tracking_max_prompts
+    return {
+        "scheduled": bool(ent.get("answer_tracking_scheduled")),
+        "reanalyse": bool(ent.get("answer_tracking_reanalyse")),
+        "monthly_runs": limit,
+        "plan_limited": limit is not None and (ceiling is None or limit < ceiling),
+        "max_prompts": most if prompts is None else min(prompts, most),
+        "prompts_plan_limited": prompts is not None and prompts < most,
+    }
+
+
+def answer_tracking_runs_since(db: Session, org_id: str, since: datetime) -> int:
+    """Live runs started since `since`, except those where every provider call failed (the
+    customer got nothing). Usage events survive the deletion of a prompt set; run rows cover
+    the ones from before events were recorded. Simulator runs never count."""
+    events = (db.query(func.count(UsageEvent.id))
+              .filter(UsageEvent.organization_id == org_id, UsageEvent.kind == USAGE_ANSWER_TRACKING_RUN,
+                      UsageEvent.created_at >= since).scalar() or 0)
+    rows = db.query(func.count(PromptRun.id)).filter(
+        PromptRun.organization_id == org_id, PromptRun.run_mode == "provider_tracking",
+        PromptRun.created_at >= since)
+    fruitless = rows.filter(PromptRun.status == RUN_FAILED, PromptRun.total_calls > 0,
+                            PromptRun.failed_calls == PromptRun.total_calls).scalar() or 0
+    return max(0, max(events, rows.scalar() or 0) - fruitless)
+
+
+def answer_tracking_quota(db: Session, org_id: str) -> dict:
+    """{limit, used, remaining, unlimited} live Answer Tracking runs this month."""
+    return _quota(_answer_tracking_limit(entitlements(db, org_id)),
+                  answer_tracking_runs_since(db, org_id, _month_start()))
+
+
+def answer_tracking_reanalyses_this_month(db: Session, org_id: str) -> int:
+    return (db.query(func.count(UsageEvent.id))
+            .filter(UsageEvent.organization_id == org_id,
+                    UsageEvent.kind == USAGE_ANSWER_TRACKING_REANALYSIS,
+                    UsageEvent.created_at >= _month_start()).scalar() or 0)
 
 
 def _quota(limit: int | None, used: int) -> dict:

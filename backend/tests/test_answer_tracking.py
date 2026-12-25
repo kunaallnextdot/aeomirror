@@ -348,6 +348,7 @@ def test_scheduling_isolates_per_set_failure(monkeypatch):
         db.commit()
         return run
     monkeypatch.setattr(scheduling, "execute_run", fake_execute)
+    _patch_providers(monkeypatch, [FakeProvider("anthropic")])     # a run needs a provider
 
     started = asyncio.run(scheduling.run_scheduled(SessionLocal(), now=now))
     assert ok["n"] >= 1                                            # set B still ran despite A failing

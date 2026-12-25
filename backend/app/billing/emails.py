@@ -100,6 +100,15 @@ def send_subscription_activated(db, org, subscription) -> str:
 
 
 def send_subscription_cancelled(db, org, subscription) -> str:
+    if subscription.status == "canceled":   # it has ended: nothing left to resume
+        subject = "Your AEOMirror subscription has ended"
+        text = ("Your Pro subscription has ended and you won't be charged again. Your account "
+                f"is now on the Free plan.\n\nYou can upgrade again anytime: {settings.app_base_url}")
+        html_body = _wrap("<p>Your Pro subscription has ended and you won't be charged again. "
+                          "Your account is now on the Free plan.</p>"
+                          f"<p><a href=\"{settings.app_base_url}\">Upgrade again anytime</a></p>")
+        return _emit(db, org, "subscription_cancelled", subject, text, html_body,
+                     {"subscription_id": subscription.id})
     subject = "Your AEOMirror subscription has been cancelled"
     when = subscription.current_period_end.date().isoformat() if subscription.current_period_end else "the end of the period"
     text = (f"Your Pro subscription is cancelled and will remain active until {when}.\n\n"
@@ -122,11 +131,29 @@ def send_renewal_reminder(db, org, subscription) -> str:
 
 
 def send_payment_failed(db, org, subscription=None) -> str:
+    """Sent once per unpaid invoice, with the date Pro ends and a link to pay."""
+    from app.billing.entitlements import grace_ends_at
+    ends = grace_ends_at(subscription)
+    link = getattr(subscription, "payment_url", None) or settings.app_base_url
+    action = "Pay the open invoice" if link != settings.app_base_url else "Open billing"
+    keep = (f"You keep Pro until {ends.date().isoformat()} (UTC). If the payment still "
+            "hasn't gone through by then, your account moves to the Free plan."
+            if ends else "Please settle it to keep Pro active.")
     subject = "Action needed: your AEOMirror payment failed"
-    text = ("We couldn't process your latest payment. Please update your payment method "
-            f"to keep Pro active.\n\n{settings.app_base_url}")
-    html_body = _wrap("<p>We couldn't process your latest payment. Please update your "
-                      "payment method to keep Pro active.</p>"
-                      f"<p><a href=\"{settings.app_base_url}\">Update payment method</a></p>")
+    text = f"We couldn't process your latest payment.\n\n{keep}\n\n{action}: {link}"
+    html_body = _wrap(f"<p>We couldn't process your latest payment.</p><p>{html.escape(keep)}</p>"
+                      f"<p><a href=\"{html.escape(link)}\">{action}</a></p>")
     return _emit(db, org, "payment_failed", subject, text, html_body,
                  {"subscription_id": getattr(subscription, "id", None)})
+
+
+def send_grace_ended(db, org, subscription) -> str:
+    link = subscription.payment_url or settings.app_base_url
+    action = "Pay the open invoice" if subscription.payment_url else "Open billing"
+    keep = ("We still couldn't collect your payment, so your account is now on the Free plan. Your data "
+            "is safe, and Pro comes back as soon as the payment succeeds.")
+    subject = "Your AEOMirror Pro access is paused"
+    text = f"{keep}\n\n{action}: {link}"
+    html_body = _wrap(f"<p>{html.escape(keep)}</p><p><a href=\"{html.escape(link)}\">{action}</a></p>")
+    return _emit(db, org, "grace_period_ended", subject, text, html_body,
+                 {"subscription_id": subscription.id})

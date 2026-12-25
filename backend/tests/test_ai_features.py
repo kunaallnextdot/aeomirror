@@ -40,7 +40,7 @@ def _install_ai(monkeypatch, return_value, key="test-anthropic-key"):
     monkeypatch.setattr(settings, "anthropic_api_key", key)
     calls = {"n": 0}
 
-    def fake_complete(system, user_content, max_tokens=None, timeout=None):
+    def fake_complete(system, user_content, max_tokens=None, timeout=None, **_):
         calls["n"] += 1
         return return_value
 
@@ -415,7 +415,7 @@ def test_content_insights_over_budget_returns_504_and_bounds_ai_timeout(monkeypa
     monkeypatch.setattr(rd, "fetch", _fake_fetch)
     seen = {}
 
-    def slow_complete(system, user_content, max_tokens=None, timeout=None):
+    def slow_complete(system, user_content, max_tokens=None, timeout=None, **_):
         seen["timeout"] = timeout          # recorded before the (budget-exceeding) sleep
         _time.sleep(2)
         return _CONTENT

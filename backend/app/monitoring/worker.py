@@ -68,6 +68,28 @@ async def _maybe_run_extractions(db, keep_going=None) -> int:
         return 0
 
 
+# Lost-webhook safety net: also at most hourly.
+_BILLING_SYNC_INTERVAL = 3600.0
+_last_billing_sync: float | None = None
+
+
+def _maybe_sync_billing(db, keep_going=None) -> int:
+    """Best-effort re-read of overdue subscriptions from the payment provider, throttled
+    to ~hourly. Never raises."""
+    global _last_billing_sync
+    now = time.monotonic()
+    if _last_billing_sync is not None and now - _last_billing_sync < _BILLING_SYNC_INTERVAL:
+        return 0
+    _last_billing_sync = now
+    try:
+        from app.billing.service import sync_overdue_subscriptions
+        return sync_overdue_subscriptions(db, keep_going=keep_going)
+    except Exception:   # noqa: BLE001 — must not break the worker
+        db.rollback()
+        logger.exception("billing sync failed")
+        return 0
+
+
 def _maybe_purge_snapshots(db) -> int:
     """Best-effort retention cleanup, throttled to ~hourly. Never raises."""
     global _last_snapshot_purge
@@ -140,7 +162,7 @@ async def tick(should_continue=None, on_progress=None, holder=None) -> dict:
     go = should_continue or (lambda: True)
     beat = on_progress or (lambda: None)
     counts = {"enqueued": 0, "processed": 0, "summaries": {}, "digests": 0, "answer_tracking_runs": 0,
-              "answer_tracking_extractions": 0, "snapshots_purged": 0}
+              "answer_tracking_extractions": 0, "subscriptions_synced": 0, "snapshots_purged": 0}
     db = SessionLocal()
     try:
         if not go():
@@ -173,6 +195,8 @@ async def tick(should_continue=None, on_progress=None, holder=None) -> dict:
             "answer_tracking", holder, go, beat, lambda k: _maybe_run_answer_tracking(db, k), 0)
         counts["answer_tracking_extractions"] = await _phase(
             "answer_tracking_extraction", holder, go, beat, lambda k: _maybe_run_extractions(db, k), 0)
+        counts["subscriptions_synced"] = await _phase(
+            "billing_sync", holder, go, beat, lambda k: anyio.to_thread.run_sync(_maybe_sync_billing, db, k), 0)
         # Idempotent (deletes past-retention rows); runs without a phase lease.
         if go():
             counts["snapshots_purged"] = _maybe_purge_snapshots(db)
@@ -218,6 +242,7 @@ async def run_worker_loop() -> None:
     logger.info("scheduler candidate %s started (interval=%ss)", lease.holder, settings.scheduler_interval_seconds)
     try:
         while not _stop.is_set():
+            wait = settings.scheduler_interval_seconds
             try:
                 if not lease.held and await asyncio.to_thread(lease.try_acquire):
                     logger.info("scheduler leadership acquired by %s", lease.holder)
@@ -227,12 +252,14 @@ async def run_worker_loop() -> None:
                         res = await asyncio.to_thread(_tick_in_own_loop, should_continue, keeper.progress, lease.holder)
                     finally:
                         keeper.busy(False)
+                    if res["processed"] >= settings.scheduler_batch_size:
+                        wait = min(wait, settings.scheduler_backlog_interval_seconds)
                     if res["processed"] or res["enqueued"]:
                         logger.info("worker tick %s", res)
             except Exception:
                 logger.exception("worker tick failed")
             try:
-                await asyncio.wait_for(_stop.wait(), timeout=settings.scheduler_interval_seconds)
+                await asyncio.wait_for(_stop.wait(), timeout=wait)
             except asyncio.TimeoutError:
                 pass
     finally:

@@ -89,3 +89,35 @@ def test_ticks_never_overlap_within_a_process(monkeypatch):
     monkeypatch.setattr(worker, "tick", tick)
     asyncio.run(worker.run_worker_loop())
     assert runs[0] == 3 and peak[0] == 1
+
+
+def test_loop_waits_briefly_while_the_queue_is_backed_up(monkeypatch):
+    """A full batch means more work is waiting: don't sit out the whole interval."""
+    waits, results = [], [{"processed": worker.settings.scheduler_batch_size, "enqueued": 0},
+                          {"processed": 1, "enqueued": 0}]
+
+    class Lease:
+        held, holder = True, "me"
+        def release(self): ...
+
+    class Keeper:
+        def __init__(self, lease): ...
+        def start(self): ...
+        def stop(self): ...
+        def busy(self, on): ...
+        def progress(self): ...
+
+    async def wait_for(coro, timeout):
+        coro.close()
+        waits.append(timeout)
+        if not results:
+            worker.stop_worker()
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(worker.leader, "LeaderLease", Lease)
+    monkeypatch.setattr(worker.leader, "LeaseKeeper", Keeper)
+    monkeypatch.setattr(worker, "_tick_in_own_loop", lambda *a: results.pop(0))
+    monkeypatch.setattr(worker.asyncio, "wait_for", wait_for)
+    asyncio.run(worker.run_worker_loop())
+    s = worker.settings
+    assert waits == [s.scheduler_backlog_interval_seconds, s.scheduler_interval_seconds]

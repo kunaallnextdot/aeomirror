@@ -57,6 +57,9 @@ class OpenAIProvider(BaseProvider):
         text, cites = _text_and_citations(resp)
         usage = resp.get("usage") or {}
         tokens = {"input": usage.get("input_tokens"), "output": usage.get("output_tokens")}
+        if search:
+            tokens["web_searches"] = sum(1 for item in (resp.get("output") or [])
+                                         if isinstance(item, dict) and item.get("type") == "web_search_call")
         return ProviderResult(
             text=text,
             citations=(cites if search else None),   # None = cannot report (no search)

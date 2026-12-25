@@ -10,9 +10,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthContext, require_permission
+from app.billing import entitlements
 from app.config import settings
+from app.core import ai_usage, inflight
 from app.db.models import (
-    EXTRACTION_PENDING, ROLE_ADMIN, ROLE_OWNER,
+    USAGE_ANSWER_TRACKING_REANALYSIS,
+    EXTRACTION_RUNNING, ROLE_ADMIN, ROLE_OWNER,
     Monitor, PromptResult, PromptResultAnalysis, PromptRun, PromptSet, Scan, TrackedPrompt,
 )
 from app.db.session import get_db
@@ -21,9 +24,10 @@ from app.schemas.answer_tracking import (
     UpdatePromptRequest, UpdatePromptSetRequest,
 )
 from app.services.answer_tracking import (
-    aggregation, extraction, gap_analysis, runner, service, visibility,
+    aggregation, extraction, runner, service, visibility,
 )
 from app.services.answer_tracking.errors import RunRefused
+from app.services.answer_tracking.providers import rate_for
 
 router = APIRouter(tags=["answer-tracking"])
 
@@ -117,6 +121,7 @@ def monitor_answer_tracking(monitor_id: str,
     runs = (db.query(PromptRun)
             .filter(PromptRun.prompt_set_id == ps.id)
             .order_by(PromptRun.created_at.desc()).limit(20).all())
+    access = entitlements.answer_tracking_access(db, ctx.org_id)
     return {
         **_monitor_brand_out(m),
         "max_prompts": settings.answer_tracking_max_prompts,
@@ -124,6 +129,9 @@ def monitor_answer_tracking(monitor_id: str,
         "runs": [_run_out(r) for r in runs],
         "suggestions": service.suggest_prompts(m),
         "estimate": service.estimate_run(db, ps),
+        "run_quota": entitlements.answer_tracking_quota(db, ctx.org_id),
+        "run_max_prompts": access["max_prompts"],
+        "scheduled_tracking": access["scheduled"],
         "trend": aggregation.set_trend(db, ps, n=10),
     }
 
@@ -193,7 +201,7 @@ async def monitor_run(monitor_id: str,
         run = service.create_run(db, ps, now=datetime.utcnow(), can_override=can_override,
                                   override=override, actor_user_id=ctx.user.id)
     except RunRefused as exc:
-        raise HTTPException(status_code=429, detail=exc.detail,
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail,
                             headers={"X-Run-Refused-Reason": exc.reason})
     await runner.execute_run(db, run)
     return {"run_id": run.id, "status": run.status}
@@ -369,7 +377,7 @@ async def run_prompt_set(prompt_set_id: str,
         # A curated, user-facing string (it names the next eligible time for the interval
         # case) so the frontend surfaces it directly. `reason` is echoed in a header for
         # programmatic callers without breaking the string-detail contract.
-        raise HTTPException(status_code=429, detail=exc.detail,
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail,
                             headers={"X-Run-Refused-Reason": exc.reason})
     await runner.execute_run(db, run)
     return {"run_id": run.id, "status": run.status}
@@ -409,7 +417,6 @@ def run_summary(run_id: str,
     the same granular entitlement flags `gate_visibility` already uses — no second
     paywall mechanism."""
     run = _owned_run(db, ctx, run_id)
-    from app.billing import entitlements
     access = entitlements.ai_visibility_access(db, ctx.org_id)
     return visibility.gate_run_summary(aggregation.run_summary(db, run), access)
 
@@ -453,7 +460,6 @@ def run_visibility(run_id: str,
     trend = aggregation.set_trend(db, ps, n=10) if ps else None
     scan_report = _scan_report_for_run(db, run)
     payload = visibility.build_ai_visibility(summary, scan_report=scan_report, trend=trend)
-    from app.billing import entitlements
     return _gate_visibility(payload, entitlements.ai_visibility_access(db, ctx.org_id))
 
 
@@ -519,9 +525,27 @@ async def reanalyse_run(run_id: str,
     if ctx.role not in (ROLE_OWNER, ROLE_ADMIN):
         raise HTTPException(status_code=403,
                             detail="Only an owner or admin can re-analyse a run.")
-    run.extraction_status = EXTRACTION_PENDING
-    db.commit()
-    result = await extraction.extract_for_run(db, run)
-    gap = await gap_analysis.run_gap_analysis_for_run(db, run)   # regenerate gap-to-action too
+    if run.run_mode != "provider_tracking":
+        raise HTTPException(status_code=409, detail="Simulator runs have no AI answers to re-analyse.")
+    if not entitlements.answer_tracking_access(db, ctx.org_id)["reanalyse"]:
+        raise HTTPException(status_code=402, detail="Re-analysing a run is a Pro feature.")
+    limit = settings.answer_tracking_monthly_reanalysis_limit
+    if entitlements.answer_tracking_reanalyses_this_month(db, ctx.org_id) >= limit:
+        raise HTTPException(status_code=429, detail=f"Monthly re-analysis limit reached ({limit}).")
+    # Checked before the old analysis is replaced: being out of budget must not lose it.
+    answers = db.query(PromptResult).filter(PromptResult.run_id == run.id,
+                                            PromptResult.error.is_(None)).count()
+    expected = answers * rate_for(settings.answer_tracking_extraction_provider.strip().lower())
+    if ai_usage.budget_block(db, ctx.org_id, expected_usd=expected):
+        raise HTTPException(status_code=429, detail="This month's AI budget has been reached.")
+    with inflight.single_flight(f"reanalyse:{ctx.org_id}", 3600) as mine:   # one at a time per org
+        if not mine:
+            raise HTTPException(status_code=409, detail="A re-analysis is already in progress.")
+        if run.extraction_status == EXTRACTION_RUNNING:
+            raise HTTPException(status_code=409, detail="This run is already being analysed.")
+        entitlements.record_usage(db, ctx.org_id, USAGE_ANSWER_TRACKING_REANALYSIS)
+        result = await extraction.analyse_run(db, run)      # gap-to-action is regenerated too
+        if result is None:
+            raise HTTPException(status_code=409, detail="This run is already being analysed.")
     return {"run_id": run.id, "extraction_status": run.extraction_status,
-            "analyzed": result.get("analyzed", 0), "gap_analyses": gap.get("generated", 0)}
+            "analyzed": result["analyzed"], "gap_analyses": result["gap_analyses"]}

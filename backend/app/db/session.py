@@ -49,10 +49,14 @@ engine = _make_engine()
 # SQLite (dev/tests) has no server pool to protect: one engine serves both.
 background_engine = engine if settings.uses_sqlite else _make_engine(
     settings.db_background_pool_size, settings.db_background_max_overflow)
+ledger_engine = engine if settings.uses_sqlite else _make_engine(
+    settings.db_ledger_pool_size, settings.db_ledger_max_overflow)
 
 
 _request_sessions = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 _background_sessions = sessionmaker(bind=background_engine, autoflush=False, autocommit=False, future=True)
+# Short transactions of the AI usage ledger only (app/core/ai_usage.py).
+LedgerSession = sessionmaker(bind=ledger_engine, autoflush=False, autocommit=False, future=True)
 
 
 def SessionLocal() -> Session:   # noqa: N802 — kept as the long-standing factory name

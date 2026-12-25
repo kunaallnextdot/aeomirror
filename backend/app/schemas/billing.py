@@ -12,3 +12,8 @@ class CheckoutRequest(BaseModel):
 
 class DevCompleteRequest(BaseModel):
     reference: str
+
+
+class CancelRequest(BaseModel):
+    at_period_end: bool = Field(
+        default=True, description="True: keep access until the paid period ends. False: end it now.")

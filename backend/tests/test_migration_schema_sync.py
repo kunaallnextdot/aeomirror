@@ -90,7 +90,7 @@ def test_alembic_head_matches_the_latest_ga4_migration():
     from alembic.script import ScriptDirectory
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["f2c7a9d3b1e5"], (
+    assert heads == ["c5e8a1d7f3b2"], (
         f"expected alembic head to be a9d4e2f6c1b8, got {heads} — update this test "
         "alongside whatever new migration moved the head"
     )

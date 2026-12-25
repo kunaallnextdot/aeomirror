@@ -42,6 +42,7 @@ def parse_web_search_citations(content: list) -> list[dict]:
 
 class AnthropicProvider(BaseProvider):
     name = "anthropic"
+    max_output_tokens = _MAX_TOKENS
     supports_citations = True        # web search wired -> can report citations
 
     async def query(self, prompt: str, *, timeout: int, search: bool = False) -> ProviderResult:
@@ -54,6 +55,8 @@ class AnthropicProvider(BaseProvider):
         if search:
             body["tools"] = [{"type": settings.answer_tracking_anthropic_search_tool,
                               "name": "web_search"}]
+            if settings.answer_tracking_anthropic_max_searches > 0:    # each one is billed
+                body["tools"][0]["max_uses"] = settings.answer_tracking_anthropic_max_searches
         resp = await post_json(
             _ENDPOINT,
             headers={
@@ -70,6 +73,9 @@ class AnthropicProvider(BaseProvider):
                        if isinstance(b, dict) and b.get("type") == "text")
         usage = resp.get("usage") or {}
         tokens = {"input": usage.get("input_tokens"), "output": usage.get("output_tokens")}
+        searches = (usage.get("server_tool_use") or {}).get("web_search_requests")
+        if searches is not None:
+            tokens["web_searches"] = searches
         # search on -> report citations (list, maybe empty); search off -> cannot report (None)
         citations = parse_web_search_citations(content) if search else None
         return ProviderResult(
